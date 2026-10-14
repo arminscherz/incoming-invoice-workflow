@@ -30,6 +30,7 @@ Add a Google Drive `webViewLink` to the extracted invoice data and include it in
     - `GDRIVE_OAUTH_CLIENT_KEY`: OAuth 2.0 Client Secret (from .env).
     - `GDRIVE_TOKEN_JSON`: Path to store the authorized token (default: `token.json` in working directory).
     - Refreshed tokens are saved back to disk to persist renewals.
+    - *GCP OAuth Client "Agentic" (`is_agentic`) Setting*: Google requires the "agentic" setting in GCP Console only for Workspace MCP servers. Standard Google Workspace REST APIs (Drive API v3, Sheets API v4) used here do not require this setting.
   - `gdrive_link` is included in `RESULT_COLUMNS`.
 
 ## Implementation Details

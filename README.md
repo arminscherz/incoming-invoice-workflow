@@ -86,6 +86,9 @@ GDRIVE_SERVICE_ACCOUNT_JSON=service_account.json
 # Option B: Google OAuth 2.0 User Credentials (Fallback)
 # Note: token.json will also be saved in and read from the working directory.
 # If using OAuth, set the GCP OAuth Consent Screen to "In production" to prevent 7-day expiration.
+# Note on GCP "Agentic" setting (is_agentic): Google Workspace REST APIs (Drive API v3, Sheets API v4)
+# used by this project do not require the "is_agentic" setting. The agentic classification in the GCP Console
+# is only required if calling Workspace Model Context Protocol (MCP) servers.
 GDRIVE_OAUTH_CLIENT_ID=your_google_oauth_client_id_here
 GDRIVE_OAUTH_CLIENT_KEY=your_google_oauth_client_secret_here
 GDRIVE_TOKEN_JSON=token.json
