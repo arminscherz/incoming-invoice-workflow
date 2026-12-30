@@ -40,19 +40,19 @@ Functionality is divided into distinct phases. Do not mix these responsibilities
     - **Output:**
         - File path to validated JSON invoice files.
 3. **Record (`record`):**
-    - **Goal:** Write data to CSV after checking for duplicates.
+    - **Goal:** Write data to CSV and generate hybrid ZUGFeRD/Factur-X PDF/A-3 files after checking for duplicates.
     - **Inputs:**
         - File path to the validated invoice data as JSON files.
         - File path to the CSV file for data export
         - File path to the folder for invoice archiving
-    - **Tech:** CSV standard library, Google Sheets API (for duplicate lookups).
-    - **Output:** Path to updated CSV. Moves source files to ARCHIVE_DIR. If a duplicate is found in the 'Ausgaben' sheet tab, it skips writing to CSV and exits with `0`.
+    - **Tech:** CSV standard library, `factur-x`, Google Sheets API (for duplicate lookups).
+    - **Output:** Path to updated CSV. Atomically generates/validates the ZUGFeRD PDF before appending to CSV (using a synthetic Seller ID fallback if `vendor_vat_id` is absent). If a duplicate is found in the local CSV or the 'Ausgaben' sheet tab, it skips writing and exits with `0`.
 4. **Orchestration (`process`):**
     - **Goal:** Combine steps 1-3 for multiple invoices (up to 20).
     - **Logic:**
         - Check the INGEST folder for invoice files
-        - For each invoice file, execute steps 'Ingest', 'Validate' and 'Record'.
-        - Move successfuly processed files to the ARCHIVE_DIR
+        - Submit all discovered invoices in a single combined Gemini batch job (`ingest_batch`), then execute 'Validate' (with a 1-shot synchronous Gemini retry on validation exit code `3`) and 'Record' per invoice.
+        - Move successfully processed files to the ARCHIVE_DIR
 
 ## 2. Technology Stack Standards
 
@@ -93,8 +93,8 @@ Invoices triggering non-zero exits should be logged clearly and moved to `ERROR_
 - **Path Handling:** Use `pathlib.Path` instead of `os.path` strings where possible.
 - **Environment Variables:** Access secrets and config via `os.getenv` or `dotenv`. Do **not** hardcode API keys. The consolidated spreadsheet ID is loaded via `GOOGLE_SPREADSHEET_ID`.
 - **Logging:** Always use the central logging mechanism. Provide clear error logs as notifications are out of scope for the MVP.
-- **Idempotency:** Ensure that commands can be re-run safely without duplicating data by performing Google Sheet duplicate checks against the consolidated sheet before processing files.
-- **Enhanced Bank Statement Matching Heuristics:** Matches are scored to prioritize structured references (invoice numbers matched in description or Nachricht) over exact/partial vendor keywords, and log explicit warnings if multiple transaction candidates match.
+- **Idempotency:** Ensure that commands can be re-run safely without duplicating data by checking both the local `invoices_record.csv` and the Google Sheet `'Ausgaben'` tab (cached per batch) before recording.
+- **Enhanced Bank Statement Matching Heuristics:** Matches normalize umlauts, filter out incoming credits, and prioritize structured references (`invoice_number` / `payment_reference` matched across `Referenz`, `Bezeichnung`, and `Nachricht`) over exact/partial vendor keywords, logging warnings if multiple candidates match.
 - **Soft Warning Design:** If implausible values are extracted (e.g. non-zero values for 0% VAT), they are kept as extracted, logging a soft warning. Downstream math checks automatically determine whether the overall invoice is mathematically consistent (warning and failing validation instead of silently overriding values).
 
 ## 6. Test driven development
