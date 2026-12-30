@@ -369,9 +369,44 @@ def test_reextract_invoice_sync_success(tmp_path, mocker):
 
     assert isinstance(result, InvoiceData)
     assert result.date == "2026-12-23"
-    assert result.tax_amount_10_percent_VAT == 0.48
     assert result.gdrive_link == "https://drive.google.com/file/d/orig/view"
     mock_client_cls.return_value.models.generate_content.assert_called_once()
+
+
+def test_reextract_invoice_sync_bounded_thinking_and_retries(tmp_path, mocker):
+    """reextract_invoice_sync passes thinking_config, uses GEMINI_RETRY_TIMEOUT_SECONDS, and retries at most once."""
+    from ii_workflow.ingest import reextract_invoice_sync
+
+    mocker.patch("time.sleep", return_value=None)
+    pdf_path = _create_dummy_pdf(tmp_path / "Stroeck_20261223.pdf")
+    previous_data = _base_invoice_dict(vendor_name="Ströck")
+
+    mocker.patch.dict(
+        os.environ,
+        {
+            "GEMINI_API_KEY": "test-key",
+            "AI_MODEL": "gemini-2.5-flash",
+            "GEMINI_RETRY_TIMEOUT_SECONDS": "45",
+        },
+    )
+    mock_client_cls = mocker.patch("ii_workflow.ingest.Client")
+    mock_gen = mock_client_cls.return_value.models.generate_content
+    mock_gen.side_effect = RuntimeError("504 DEADLINE_EXCEEDED")
+
+    with pytest.raises(RuntimeError, match="504 DEADLINE_EXCEEDED"):
+        reextract_invoice_sync(pdf_path, previous_data, "VAT mismatch")
+
+    # 1 initial call + max_retries=1 = 2 calls total (not 4)
+    assert mock_gen.call_count == 2
+
+    # Verify HTTP timeout was 45_000 ms
+    client_kwargs = mock_client_cls.call_args.kwargs
+    assert client_kwargs["http_options"].timeout == 45_000
+
+    # Verify GenerateContentConfig included a bounded thinking_config
+    gen_config = mock_gen.call_args.kwargs["config"]
+    assert gen_config.thinking_config is not None
+    assert gen_config.thinking_config.thinking_budget == 1024
 
 
 def test_process_validation_retry_recovers_invoice(tmp_path, mocker):
@@ -768,3 +803,127 @@ def test_validate_bank_missing_optional_columns_safe(tmp_path, mocker):
     assert res.exit_code == 0, res.output
     # Should NOT match Zahlungs-ID via row[-1] fallback!
     assert json.loads((validated_dir / "inv-validated.json").read_text())["payment_method"] == "bar"
+
+
+# =============================================================================
+# Phase 3b: Gemini Helium Compatibility & Startup AI Model Currency Check
+# =============================================================================
+
+
+def test_build_retry_thinking_config_helium_uses_thinking_level(mocker):
+    """gemini-helium, gemini-4-*, gemini-3*, and *-latest must use thinking_level=LOW; only 2.5 uses thinking_budget."""
+    from google.genai import types
+    from ii_workflow.ingest import _build_retry_thinking_config
+
+    mocker.patch.dict(os.environ, {}, clear=False)
+    os.environ.pop("GEMINI_RETRY_THINKING_LEVEL", None)
+    os.environ.pop("GEMINI_RETRY_THINKING_BUDGET", None)
+
+    for modern_model in ["gemini-helium", "gemini-4-hydrogen", "gemini-4-neon", "gemini-3.8-flash", "gemini-flash-latest"]:
+        cfg = _build_retry_thinking_config(modern_model)
+        assert cfg.thinking_level == types.ThinkingLevel.LOW, f"{modern_model} should use thinking_level=LOW"
+        assert cfg.thinking_budget is None, f"{modern_model} must NOT set thinking_budget (HTTP 400 on Gemini 4/Helium)"
+
+    legacy_cfg = _build_retry_thinking_config("gemini-2.5-flash")
+    assert legacy_cfg.thinking_budget == 1024
+    assert legacy_cfg.thinking_level is None
+
+
+def test_check_ai_model_status_helium_up_to_date(caplog_loguru):
+    """Current catalog with gemini-helium logs INFO and emits no deprecation or upgrade warnings."""
+    from types import SimpleNamespace
+    from ii_workflow.ingest import check_ai_model_status
+
+    mock_client = Mock()
+    mock_client.models.get.return_value = SimpleNamespace(
+        name="models/gemini-helium",
+        display_name="Gemini Helium",
+        description="Best-in-class intelligence with speed and efficiency.",
+        labels={},
+        model_extra={},
+        supported_actions=["generateContent", "batchGenerateContent"],
+    )
+    mock_client.models.list.return_value = [
+        SimpleNamespace(name="models/gemini-helium", supported_actions=["generateContent"]),
+        SimpleNamespace(name="models/gemini-4-neon", supported_actions=["generateContent"]),
+        SimpleNamespace(name="models/gemini-4-carbon", supported_actions=["generateContent"]),
+        SimpleNamespace(name="models/gemini-4-hydrogen", supported_actions=["generateContent"]),
+        SimpleNamespace(name="models/gemini-3.8-flash", supported_actions=["generateContent"]),
+        SimpleNamespace(name="models/gemini-3.5-flash-lite", supported_actions=["generateContent"]),
+    ]
+
+    with caplog_loguru.at_level("INFO"):
+        check_ai_model_status(mock_client, "gemini-helium")
+
+    assert "AI model check passed" in caplog_loguru.text
+    assert "WARNING:" not in caplog_loguru.text
+
+
+def test_check_ai_model_status_warns_on_deprecated_metadata(caplog_loguru):
+    """Deprecated/retiring metadata in models.get logs a prominent WARNING."""
+    from types import SimpleNamespace
+    from ii_workflow.ingest import check_ai_model_status
+
+    mock_client = Mock()
+    mock_client.models.get.return_value = SimpleNamespace(
+        name="models/gemini-helium",
+        display_name="Gemini Helium",
+        description="Deprecated: gemini-helium will shut down on 2027-06-01. Migrate to gemini-lithium.",
+        labels={"lifecycle": "deprecated"},
+        model_extra={"deprecationTime": "2027-06-01T00:00:00Z"},
+        supported_actions=["generateContent"],
+    )
+    mock_client.models.list.return_value = [
+        SimpleNamespace(name="models/gemini-helium", supported_actions=["generateContent"]),
+    ]
+
+    with caplog_loguru.at_level("WARNING"):
+        check_ai_model_status(mock_client, "gemini-helium")
+
+    assert "WARNING:" in caplog_loguru.text
+    assert "deprecated" in caplog_loguru.text.lower()
+
+
+def test_check_ai_model_status_warns_on_newer_successor_in_catalog(caplog_loguru):
+    """When a newer generation or post-Helium GA successor appears in models.list(), log a WARNING."""
+    from types import SimpleNamespace
+    from ii_workflow.ingest import check_ai_model_status
+
+    mock_client = Mock()
+    mock_client.models.get.return_value = SimpleNamespace(
+        name="models/gemini-helium",
+        display_name="Gemini Helium",
+        description="Fast multimodal model.",
+        labels={},
+        model_extra={},
+        supported_actions=["generateContent"],
+    )
+    mock_client.models.list.return_value = [
+        SimpleNamespace(name="models/gemini-helium", supported_actions=["generateContent"]),
+        SimpleNamespace(name="models/gemini-lithium", supported_actions=["generateContent"]),
+        SimpleNamespace(name="models/gemini-5-flash", supported_actions=["generateContent"]),
+        # Specialized models should be ignored
+        SimpleNamespace(name="models/gemini-5-tts", supported_actions=["generateContent"]),
+        SimpleNamespace(name="models/gemini-nano-banana-4", supported_actions=["generateContent"]),
+    ]
+
+    with caplog_loguru.at_level("WARNING"):
+        check_ai_model_status(mock_client, "gemini-helium")
+
+    assert "WARNING:" in caplog_loguru.text
+    assert "gemini-lithium" in caplog_loguru.text
+    assert "gemini-5-flash" in caplog_loguru.text
+    assert "gemini-5-tts" not in caplog_loguru.text
+
+
+def test_check_ai_model_status_error_is_non_blocking(caplog_loguru):
+    """API errors during model check must be caught and never raise."""
+    from ii_workflow.ingest import check_ai_model_status
+
+    mock_client = Mock()
+    mock_client.models.get.side_effect = ConnectionError("network down")
+    mock_client.models.list.side_effect = ConnectionError("network down")
+
+    # Must not raise
+    with caplog_loguru.at_level("WARNING"):
+        check_ai_model_status(mock_client, "gemini-helium")

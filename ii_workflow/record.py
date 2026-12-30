@@ -381,6 +381,50 @@ def parse_recipient_address(address_str: str | None) -> dict:
     return result
 
 
+def compute_vat_csv_fields(invoice: InvoiceData) -> dict[str, float]:
+    """
+    Projects the flexible vat_breakdown list onto flat CSV export columns:
+    - net/tax for 0%, 10%, 20% (and 13% if requested)
+    - net_amount_other_percent_VAT / tax_amount_other_percent_VAT summing all rates other than 0, 10, and 20.
+    """
+    net_0 = tax_0 = 0.0
+    net_10 = tax_10 = 0.0
+    net_13 = tax_13 = 0.0
+    net_20 = tax_20 = 0.0
+    net_other = tax_other = 0.0
+
+    for item in invoice.vat_breakdown:
+        rate = float(item.vat_rate)
+        if abs(rate - 0.0) < 0.01:
+            net_0 += item.net_amount
+            tax_0 += item.tax_amount
+        elif abs(rate - 10.0) < 0.01:
+            net_10 += item.net_amount
+            tax_10 += item.tax_amount
+        elif abs(rate - 20.0) < 0.01:
+            net_20 += item.net_amount
+            tax_20 += item.tax_amount
+        else:
+            net_other += item.net_amount
+            tax_other += item.tax_amount
+            if abs(rate - 13.0) < 0.01:
+                net_13 += item.net_amount
+                tax_13 += item.tax_amount
+
+    return {
+        "net_amount_0_percent_VAT": round(net_0, 2),
+        "net_amount_10_percent_VAT": round(net_10, 2),
+        "net_amount_13_percent_VAT": round(net_13, 2),
+        "net_amount_20_percent_VAT": round(net_20, 2),
+        "net_amount_other_percent_VAT": round(net_other, 2),
+        "tax_amount_0_percent_VAT": round(tax_0, 2),
+        "tax_amount_10_percent_VAT": round(tax_10, 2),
+        "tax_amount_13_percent_VAT": round(tax_13, 2),
+        "tax_amount_20_percent_VAT": round(tax_20, 2),
+        "tax_amount_other_percent_VAT": round(tax_other, 2),
+    }
+
+
 def generate_zugferd_xml(invoice: InvoiceData) -> bytes:
     """
     Generates a ZUGFeRD/Factur-X BASIC WL compliant XML document for document-level booking.
@@ -408,35 +452,24 @@ def generate_zugferd_xml(invoice: InvoiceData) -> bytes:
     due_date_dt = inv_date_dt + timedelta(days=14)
     due_date_str = due_date_dt.strftime("%Y%m%d")
 
-    # Build tax breakdown
+    # Build tax breakdown dynamically from vat_breakdown (coalescing duplicate rates)
+    grouped: dict[float, dict[str, float]] = {}
+    for item in invoice.vat_breakdown:
+        if item.net_amount == 0 and item.tax_amount == 0:
+            continue
+        rate_key = round(float(item.vat_rate), 2)
+        if rate_key not in grouped:
+            grouped[rate_key] = {"basis": 0.0, "amount": 0.0}
+        grouped[rate_key]["basis"] += item.net_amount
+        grouped[rate_key]["amount"] += item.tax_amount
+
     taxes = []
-    if invoice.net_amount_20_percent_VAT > 0 or invoice.tax_amount_20_percent_VAT > 0:
+    for rate_key in sorted(grouped.keys(), reverse=True):
         taxes.append({
-            "rate": 20.0,
-            "basis": invoice.net_amount_20_percent_VAT,
-            "amount": invoice.tax_amount_20_percent_VAT,
-            "category": "S",
-        })
-    if invoice.net_amount_13_percent_VAT > 0 or invoice.tax_amount_13_percent_VAT > 0:
-        taxes.append({
-            "rate": 13.0,
-            "basis": invoice.net_amount_13_percent_VAT,
-            "amount": invoice.tax_amount_13_percent_VAT,
-            "category": "S",
-        })
-    if invoice.net_amount_10_percent_VAT > 0 or invoice.tax_amount_10_percent_VAT > 0:
-        taxes.append({
-            "rate": 10.0,
-            "basis": invoice.net_amount_10_percent_VAT,
-            "amount": invoice.tax_amount_10_percent_VAT,
-            "category": "S",
-        })
-    if invoice.net_amount_0_percent_VAT > 0 or invoice.tax_amount_0_percent_VAT > 0:
-        taxes.append({
-            "rate": 0.0,
-            "basis": invoice.net_amount_0_percent_VAT,
-            "amount": invoice.tax_amount_0_percent_VAT,
-            "category": "Z",
+            "rate": rate_key,
+            "basis": round(grouped[rate_key]["basis"], 2),
+            "amount": round(grouped[rate_key]["amount"], 2),
+            "category": "Z" if abs(rate_key) < 0.01 else "S",
         })
 
     if not taxes:
@@ -553,7 +586,7 @@ def generate_zugferd_xml(invoice: InvoiceData) -> bytes:
         xml_parts.append('        <ram:TypeCode>VAT</ram:TypeCode>')
         xml_parts.append(f'        <ram:BasisAmount>{tax["basis"]:.2f}</ram:BasisAmount>')
         xml_parts.append(f'        <ram:CategoryCode>{tax["category"]}</ram:CategoryCode>')
-        xml_parts.append(f'        <ram:RateApplicablePercent>{tax["rate"]}</ram:RateApplicablePercent>')
+        xml_parts.append(f'        <ram:RateApplicablePercent>{tax["rate"]:g}</ram:RateApplicablePercent>')
         xml_parts.append('      </ram:ApplicableTradeTax>')
 
     xml_parts.append('      <ram:SpecifiedTradePaymentTerms>')
@@ -619,6 +652,8 @@ def record_run(
         raise typer.Exit(code=1)
 
     invoice_dict = invoice.model_dump()
+    # Project flexible vat_breakdown onto flat CSV columns (0%, 10%, 20%, other)
+    invoice_dict.update(compute_vat_csv_fields(invoice))
 
     for key, value in invoice_dict.items():
         if isinstance(value, float):

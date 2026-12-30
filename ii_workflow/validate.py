@@ -3,11 +3,12 @@ import re
 import json
 from pathlib import Path
 from datetime import datetime
+from pydantic import ValidationError
 import typer
 from loguru import logger
 import openpyxl
 
-from .models import InvoiceData
+from .models import InvoiceData, VatBreakdownItem
 
 COMMON_VENDOR_TERMS = {
     "gmbh", "ag", "kg", "og", "gesmbh", "e.u.", "eu", "co", "ltd", "inc", "sa", "se", "gbr",
@@ -199,14 +200,26 @@ def validate_run(
     try:
         with open(json_path, "r") as f:
             data_dict = json.load(f)
-        invoice = InvoiceData.model_validate(data_dict)
     except Exception as e:
-        logger.error(f"Failed to parse invoice JSON: {e}")
+        logger.error(f"Failed to read invoice JSON: {e}")
         raise typer.Exit(code=1)
 
+    try:
+        invoice = InvoiceData.model_validate(data_dict)
+    except ValidationError as e:
+        _fail_validation(f"Schema validation failed for {json_path.name}: {e}")
+
+    if not invoice.vat_breakdown:
+        _fail_validation(f"Validation failed: vat_breakdown must contain at least 1 entry for {json_path.name}")
+
+    for item in invoice.vat_breakdown:
+        if item.vat_rate < 0:
+            _fail_validation(f"Validation failed: negative VAT rate ({item.vat_rate}%) detected for {json_path.name}")
+
     # 2b. Soft Warning for 0% VAT
-    if invoice.tax_amount_0_percent_VAT > 0.0:
-        logger.warning(f"Inconsistent tax amount for 0% VAT detected: {invoice.tax_amount_0_percent_VAT}. Keeping value as extracted.")
+    for item in invoice.vat_breakdown:
+        if abs(item.vat_rate) < 0.01 and item.tax_amount > 0.0:
+            logger.warning(f"Inconsistent tax amount for 0% VAT detected: {item.tax_amount}. Keeping value as extracted.")
 
     # 2c. Invoice Date Check (> 6 months from today)
     inv_date_dt = _parse_date(invoice.date)
@@ -224,12 +237,7 @@ def validate_run(
     net = invoice.total_invoice_amount_net
     tax = invoice.total_invoice_amount_tax
 
-    sum_taxes = (
-        invoice.tax_amount_0_percent_VAT
-        + invoice.tax_amount_10_percent_VAT
-        + invoice.tax_amount_13_percent_VAT
-        + invoice.tax_amount_20_percent_VAT
-    )
+    sum_taxes = sum(item.tax_amount for item in invoice.vat_breakdown)
 
     if abs(gross - net) < 0.05 and (abs(tax) > 0.0 or abs(sum_taxes) > 0.0 or invoice.tip_amount > 0.0):
         logger.warning(f"Gross amount ({gross}) equals Net amount ({net}). Recalculating net amount...")
@@ -244,34 +252,23 @@ def validate_run(
     logger.success(f"Validation passed: Gross equals Net + Tax for {json_path.name}")
 
     if abs(sum_taxes - tax) > 0.05:
-        _fail_validation(f"Math validation failed: Sum of VAT fields ({sum_taxes}) does not equal total tax ({tax})")
+        _fail_validation(f"Math validation failed: Sum of VAT fields ({round(sum_taxes, 2)}) does not equal total tax ({tax})")
 
     logger.success(f"Validation passed: Tax amounts match the tax sum for {json_path.name}")
 
-    sum_net_amounts = (
-        invoice.net_amount_0_percent_VAT
-        + invoice.net_amount_10_percent_VAT
-        + invoice.net_amount_13_percent_VAT
-        + invoice.net_amount_20_percent_VAT
-    )
+    sum_net_amounts = sum(item.net_amount for item in invoice.vat_breakdown)
     if abs(sum_net_amounts - net) > 0.05:
-        _fail_validation(f"Math validation failed: Net amounts sum ({sum_net_amounts}) does not match total invoice net amount ({net})")
+        _fail_validation(f"Math validation failed: Net amounts sum ({round(sum_net_amounts, 2)}) does not match total invoice net amount ({net})")
 
     logger.success(f"Validation passed: Net amounts match the total net amount for {json_path.name}")
 
-    # 5b. VAT Amount Consistency Check
-    vat_checks = [
-        ("0%", invoice.tax_amount_0_percent_VAT, invoice.net_amount_0_percent_VAT * 0.00),
-        ("10%", invoice.tax_amount_10_percent_VAT, invoice.net_amount_10_percent_VAT * 0.10),
-        ("13%", invoice.tax_amount_13_percent_VAT, invoice.net_amount_13_percent_VAT * 0.13),
-        ("20%", invoice.tax_amount_20_percent_VAT, invoice.net_amount_20_percent_VAT * 0.20),
-    ]
-
-    for vat_name, actual_tax, expected_tax in vat_checks:
-        if abs(actual_tax - expected_tax) > 0.02:
+    # 5b. Generic VAT Amount Consistency Check across all vat_breakdown entries
+    for item in invoice.vat_breakdown:
+        expected_tax = item.net_amount * (item.vat_rate / 100.0)
+        if abs(item.tax_amount - expected_tax) > 0.02:
             _fail_validation(
-                f"VAT amount consistency check failed for {vat_name}: "
-                f"Actual tax ({actual_tax}) does not match expected tax ({round(expected_tax, 2)}) for {json_path.name}"
+                f"VAT amount consistency check failed for {item.vat_rate:g}%: "
+                f"Actual tax ({item.tax_amount}) does not match expected tax ({round(expected_tax, 2)}) for {json_path.name}"
             )
 
     logger.success(f"Validation passed: VAT amounts are consistent for {json_path.name}")
@@ -487,15 +484,22 @@ def validate_run(
 
     # 8. Tip to 0% VAT Allocation
     if invoice.tip_amount > 0:
-        if invoice.net_amount_0_percent_VAT == 0:
-            logger.info(f"Allocating tip amount ({invoice.tip_amount}) to net_amount_0_percent_VAT for {json_path.name}")
-            invoice.net_amount_0_percent_VAT = invoice.tip_amount
-        elif abs(invoice.tip_amount - invoice.net_amount_0_percent_VAT) < 0.05:
-            logger.debug(f"Tip amount already matches net_amount_0_percent_VAT for {json_path.name}. Skipping calculation.")
+        zero_items = [item for item in invoice.vat_breakdown if abs(item.vat_rate) < 0.01]
+        zero_net_sum = sum(item.net_amount for item in zero_items)
+        if zero_net_sum == 0:
+            logger.info(f"Allocating tip amount ({invoice.tip_amount}) to 0% VAT in vat_breakdown for {json_path.name}")
+            if zero_items:
+                zero_items[0].net_amount = invoice.tip_amount
+            else:
+                invoice.vat_breakdown.append(
+                    VatBreakdownItem(vat_rate=0.0, net_amount=invoice.tip_amount, tax_amount=0.0)
+                )
+        elif abs(invoice.tip_amount - zero_net_sum) < 0.05:
+            logger.debug(f"Tip amount already matches 0% VAT net amount for {json_path.name}. Skipping allocation.")
         else:
             logger.warning(
-                f"Tip amount ({invoice.tip_amount}) differs from non-zero net_amount_0_percent_VAT "
-                f"({invoice.net_amount_0_percent_VAT}) for {json_path.name}. No automatic allocation performed."
+                f"Tip amount ({invoice.tip_amount}) differs from non-zero 0% VAT net amount "
+                f"({zero_net_sum}) for {json_path.name}. No automatic allocation performed."
             )
 
     # 9. Save Validated JSON

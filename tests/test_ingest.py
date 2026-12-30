@@ -112,7 +112,9 @@ def test_ingest_run_success(mock_genai_client, tmp_path, mocker):
         assert data["vendor_name"] == "Test Vendor"
         assert data["total_invoice_amount_gross"] == 120.0
         assert data["purchase_category"] == "Büromaterial"
-        assert data["net_amount_20_percent_VAT"] == 100.0
+        vat_20 = [item for item in data["vat_breakdown"] if item["vat_rate"] == 20.0]
+        assert len(vat_20) == 1
+        assert vat_20[0]["net_amount"] == 100.0
 
 def test_ingest_run_file_not_found(tmp_path, mocker):
     """Test ingest run with a non-existent file."""

@@ -414,8 +414,10 @@ def test_validate_tip_allocation_to_0_vat(tip_allocation_invoice_json, tmp_path,
     
     with open(output_path, "r") as f:
         data = json.load(f)
-        # net_amount_0_percent_VAT was 0.0, tip_amount was 5.0 -> should be 5.0
-        assert data["net_amount_0_percent_VAT"] == 5.0
+        # 0% VAT bucket was absent, tip_amount was 5.0 -> should be allocated to 0% VAT in vat_breakdown
+        zero_vat = [b for b in data["vat_breakdown"] if b["vat_rate"] == 0.0]
+        assert len(zero_vat) == 1
+        assert zero_vat[0]["net_amount"] == 5.0
 
 def test_validate_tip_allocation_skip_when_already_equal(tmp_path, mocker):
     """Test that we skip allocation if tip already equals the 0% VAT field."""
@@ -457,7 +459,9 @@ def test_validate_tip_allocation_skip_when_already_equal(tmp_path, mocker):
     
     with open(validated_dir / "tip_skip_equal-validated.json", "r") as f:
         data = json.load(f)
-        assert data["net_amount_0_percent_VAT"] == 5.0 # Unchanged
+        zero_vat = [b for b in data["vat_breakdown"] if b["vat_rate"] == 0.0]
+        assert len(zero_vat) == 1
+        assert zero_vat[0]["net_amount"] == 5.0 # Unchanged
 
 def test_validate_tip_allocation_skip_when_tax_zero_not_zero(tmp_path, mocker):
     """Test that we skip allocation if 0% VAT is already non-zero (but different from tip)."""
@@ -499,7 +503,9 @@ def test_validate_tip_allocation_skip_when_tax_zero_not_zero(tmp_path, mocker):
     
     with open(validated_dir / "tip_skip_nonzero-validated.json", "r") as f:
         data = json.load(f)
-        assert data["net_amount_0_percent_VAT"] == 10.0 # Unchanged (it was 10.0 in the fixture)
+        zero_vat = [b for b in data["vat_breakdown"] if b["vat_rate"] == 0.0]
+        assert len(zero_vat) == 1
+        assert zero_vat[0]["net_amount"] == 10.0 # Unchanged (it was 10.0 in the fixture)
 
 def test_validate_net_amounts_sum_fail(tmp_path, mocker):
     """Test validation failing when net amounts sum does not match total_invoice_amount_net."""
@@ -661,7 +667,9 @@ def test_validate_bank_match_tip_amount_span(tmp_path, mocker):
         assert data["payment_method"] == "Bankkonto"
         assert data["total_payment_amount_gross"] == 25.0
         assert data["tip_amount"] == 2.2
-        assert data["net_amount_0_percent_VAT"] == 2.2
+        zero_vat = [b for b in data["vat_breakdown"] if b["vat_rate"] == 0.0]
+        assert len(zero_vat) == 1
+        assert zero_vat[0]["net_amount"] == 2.2
 
 def test_validate_bank_match_year_mismatch_futterboden(tmp_path, mocker):
     """Test bank match when invoice JSON has an OCR year error (e.g. 2020 vs 2026) corrected based on bank transaction."""
@@ -715,7 +723,9 @@ def test_validate_bank_match_year_mismatch_futterboden(tmp_path, mocker):
         data = json.load(f)
         assert data["payment_method"] == "Bankkonto"
         assert data["date"] == "2026-09-29" # Year corrected from bank transaction
-        assert data["net_amount_0_percent_VAT"] == 2.6
+        zero_vat = [b for b in data["vat_breakdown"] if b["vat_rate"] == 0.0]
+        assert len(zero_vat) == 1
+        assert zero_vat[0]["net_amount"] == 2.6
 
 def test_validate_bank_match_year_auto_correction_without_filename_date(tmp_path, mocker):
     """Test bank match when JSON has 2020 year error without date in filename (e.g. Odysseus)."""

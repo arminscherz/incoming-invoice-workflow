@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import time
 import base64
@@ -15,6 +16,47 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from .models import InvoiceData
+
+DEFAULT_AI_MODEL = "gemini-helium"
+
+KNOWN_SUPERSEDED_MODELS = {
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-001",
+    "gemini-2.0-flash-lite",
+    "gemini-2.0-flash-lite-001",
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash",
+    "gemini-3.6-flash",
+    "gemini-3.7-flash",
+    "gemini-3.8-flash",
+    "gemini-4-argon",
+    "gemini-4-hydrogen",
+}
+
+KNOWN_BASELINE_GEN4_MODELS = {
+    "gemini-helium",
+    "gemini-4-helium",
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-argon",
+}
+
+LEGACY_UNVERSIONED_MODELS = {"gemini-pro", "gemini-flash", "gemini-ultra"}
+
+SPECIALIZED_MODEL_TOKENS = (
+    "tts", "live", "image", "transcribe", "embedding", "robotics", "translate",
+    "omni", "decision", "cyber", "banana", "lyria", "genie", "veo", "imagen",
+    "gemma", "preview", "exp", "latest", "customtools", "computer-use",
+    "deep-research", "antigravity", "audio", "vision", "aqa",
+)
+
+DEPRECATION_KEYWORDS = (
+    "deprecat", "shut down", "shutdown", "retir", "discontinu",
+    "replaced by", "migrate to", "no longer available",
+)
 
 SUCCESS_JOB_STATES = {
     "JOB_STATE_SUCCEEDED",
@@ -41,12 +83,13 @@ EXTRACTION_SYSTEM_INSTRUCTION = (
     "If the total amounts differ between the invoice and the receipt, this is often due to tips. "
     "In such cases, prioritize the total amount listed on the invoice for the total_invoice_amount_* fields. "
     "Use the tip_amount field for the tip and total_payment_amount_gross for the receipt total. "
-    "Extract the individual net amounts and tax amounts corresponding to each Austrian VAT level (0%, 10%, 13%, 20%). "
+    "Extract every VAT rate printed on the invoice into vat_breakdown (at least 1 entry, e.g., 0%, 4.9%, 10%, 13%, 20%, 7%, 19%, or any other printed rate), "
+    "with each entry containing vat_rate (percentage number, e.g. 4.9 for 4.9%), net_amount, and tax_amount. "
     "Verify arithmetic consistency before answering: "
-    "net_amount_0_percent_VAT + net_amount_10_percent_VAT + net_amount_13_percent_VAT + net_amount_20_percent_VAT must equal total_invoice_amount_net; "
-    "tax_amount_0_percent_VAT + tax_amount_10_percent_VAT + tax_amount_13_percent_VAT + tax_amount_20_percent_VAT must equal total_invoice_amount_tax; "
+    "the sum of net_amount across vat_breakdown must equal total_invoice_amount_net; "
+    "the sum of tax_amount across vat_breakdown must equal total_invoice_amount_tax; "
     "total_invoice_amount_net + total_invoice_amount_tax must equal total_invoice_amount_gross; "
-    "and each tax_amount_X_percent_VAT must match net_amount_X_percent_VAT * (X / 100) within 0.02. "
+    "and for every entry, tax_amount must match net_amount * (vat_rate / 100) within 0.02. "
     "Carefully extract the vendor VAT ID (UID number, e.g., ATU12345678, DE123456789) as vendor_vat_id, "
     "including checking receipt footers, headers, and small print (omit if truly absent; do not include labels like 'UID:'). "
     "Also extract customer_vat_id, customer_name, and the vendor's address street, zip code, city, and 2-letter ISO country code (e.g., AT, DE). "
@@ -78,11 +121,158 @@ def call_with_retry(func, *args, max_retries=3, initial_delay=5, multiplier=2, *
                 raise
 
 
-def _create_genai_client(api_key: str) -> Client:
+def _create_genai_client(api_key: str, timeout_seconds: int | None = None) -> Client:
     """Creates a Google GenAI Client with configured HTTP timeout."""
-    timeout_sec = int(os.getenv("GEMINI_HTTP_TIMEOUT_SECONDS", "120"))
+    timeout_sec = timeout_seconds if timeout_seconds is not None else int(os.getenv("GEMINI_HTTP_TIMEOUT_SECONDS", "120"))
     http_options = types.HttpOptions(timeout=timeout_sec * 1000)
     return Client(api_key=api_key, http_options=http_options)
+
+
+def _build_retry_thinking_config(model_name: str) -> types.ThinkingConfig:
+    """
+    Builds a bounded ThinkingConfig for fast 1-shot synchronous correction retries.
+    Gemini 3+, Gemini 4 (including gemini-helium), and *-latest models require thinking_level
+    (thinking_budget returns HTTP 400 on Gemini 4/Helium). Only legacy Gemini 2.5 uses thinking_budget.
+    """
+    level_env = os.getenv("GEMINI_RETRY_THINKING_LEVEL")
+    if level_env:
+        level_enum = getattr(types.ThinkingLevel, level_env.strip().upper(), types.ThinkingLevel.LOW)
+        return types.ThinkingConfig(thinking_level=level_enum)
+
+    budget_env = os.getenv("GEMINI_RETRY_THINKING_BUDGET")
+    if budget_env:
+        return types.ThinkingConfig(thinking_budget=int(budget_env))
+
+    if "gemini-2.5" in model_name.lower():
+        return types.ThinkingConfig(thinking_budget=1024)
+    return types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW)
+
+
+def _is_newer_successor_model(candidate_id: str) -> bool:
+    """
+    Returns True if candidate_id is a general-purpose GA Gemini model representing a newer
+    generation (e.g. gemini-5-*, gemini-4.5-*) or a new GA element-named model beyond the
+    current Gemini 4 baseline (helium/hydrogen/neon/carbon/argon).
+    """
+    if not candidate_id.startswith("gemini-"):
+        return False
+    if any(token in candidate_id for token in SPECIALIZED_MODEL_TOKENS):
+        return False
+    if candidate_id in KNOWN_BASELINE_GEN4_MODELS or candidate_id in LEGACY_UNVERSIONED_MODELS:
+        return False
+
+    # Versioned Gemini models (e.g. gemini-5-flash, gemini-4.5-flash, gemini-3.8-flash)
+    ver_match = re.match(r"^gemini-(\d+)(?:\.(\d+))?(?:-|$)", candidate_id)
+    if ver_match:
+        major = int(ver_match.group(1))
+        minor = int(ver_match.group(2) or 0)
+        return major > 4 or (major == 4 and minor > 0)
+
+    # Non-numeric element-named GA Gemini models (e.g. gemini-lithium)
+    return True
+
+
+def check_ai_model_status(client: Client, model_name: str) -> None:
+    """
+    Non-blocking startup check that inspects the configured Gemini model's metadata and live
+    model catalog, logging warnings if the model is deprecated, retiring, missing, or if
+    newer general-purpose successor models are available.
+    """
+    model_id = model_name.removeprefix("models/").strip().lower()
+    if not model_id:
+        return
+
+    warnings_emitted = False
+
+    # 1. Inspect configured model metadata via models.get
+    try:
+        info = client.models.get(model=model_id)
+        if info is not None:
+            desc = info.description if isinstance(getattr(info, "description", None), str) else ""
+            display = info.display_name if isinstance(getattr(info, "display_name", None), str) else ""
+            labels = info.labels if isinstance(getattr(info, "labels", None), dict) else {}
+            extra = info.model_extra if isinstance(getattr(info, "model_extra", None), dict) else {}
+
+            meta_pieces = [desc, display]
+            meta_pieces.extend(f"{k}={v}" for k, v in labels.items() if isinstance(v, str))
+            for k, v in extra.items():
+                if v and any(tok in str(k).lower() for tok in ("deprecat", "shutdown", "retir", "stage", "lifecycle", "replace")):
+                    meta_pieces.append(f"{k}={v}")
+
+            combined_meta = " | ".join(p for p in meta_pieces if p)
+            combined_lower = combined_meta.lower()
+            has_deprecation_field = any(
+                extra.get(k) for k in ("deprecationTime", "deprecation_time", "shutdownDate", "shutdown_date", "replacementModel", "replacement_model")
+            )
+
+            if has_deprecation_field or any(kw in combined_lower for kw in DEPRECATION_KEYWORDS):
+                logger.warning(
+                    f"Configured AI_MODEL '{model_id}' appears deprecated or retiring ({combined_meta}). "
+                    "Consider upgrading to a newer Gemini model: https://aistudio.google.com/docs/choosing-a-model"
+                )
+                warnings_emitted = True
+    except Exception as e:
+        err_str = str(e)
+        if "404" in err_str or "NOT_FOUND" in err_str.upper():
+            logger.warning(
+                f"Configured AI_MODEL '{model_id}' was not found via Gemini API (it may have been shut down). "
+                "Check https://aistudio.google.com/docs/models for current models."
+            )
+            warnings_emitted = True
+        else:
+            logger.debug(f"Skipping models.get deprecation check for '{model_id}' due to API error: {e}")
+
+    # 2. Check known superseded models
+    if model_id in KNOWN_SUPERSEDED_MODELS or model_id.startswith(("gemini-1.", "gemini-2.0")):
+        logger.warning(
+            f"Configured AI_MODEL '{model_id}' is superseded/deprecated. "
+            f"Recommended upgrade: '{DEFAULT_AI_MODEL}' (see https://aistudio.google.com/docs/choosing-a-model)."
+        )
+        warnings_emitted = True
+
+    # 3. Scan live Gemini model catalog via models.list
+    try:
+        listed = client.models.list()
+        catalog_ids: set[str] = set()
+        successor_candidates: set[str] = set()
+
+        for m in listed or []:
+            raw_name = getattr(m, "name", None)
+            if not isinstance(raw_name, str) or not raw_name:
+                continue
+            cid = raw_name.removeprefix("models/").strip().lower()
+            if not cid.startswith("gemini-"):
+                continue
+
+            actions = getattr(m, "supported_actions", None)
+            if isinstance(actions, (list, tuple, set)) and actions:
+                if "generateContent" not in actions and "generate_content" not in actions:
+                    continue
+
+            catalog_ids.add(cid)
+            if _is_newer_successor_model(cid):
+                successor_candidates.add(cid)
+
+        if catalog_ids:
+            if not model_id.endswith("-latest") and model_id not in catalog_ids:
+                logger.warning(
+                    f"Configured AI_MODEL '{model_id}' is not listed in the active Gemini API catalog. "
+                    "Check https://aistudio.google.com/docs/choosing-a-model for current recommended models."
+                )
+                warnings_emitted = True
+
+            if successor_candidates and model_id not in successor_candidates:
+                sorted_candidates = ", ".join(sorted(successor_candidates))
+                logger.warning(
+                    f"Newer Gemini model(s) detected in API catalog: {sorted_candidates}. "
+                    f"Current AI_MODEL is '{model_id}' — review https://aistudio.google.com/docs/choosing-a-model for upgrade recommendations."
+                )
+                warnings_emitted = True
+    except Exception as e:
+        logger.debug(f"Skipping models.list catalog check for '{model_id}' due to API error: {e}")
+
+    if not warnings_emitted:
+        logger.info(f"AI model check passed: '{model_id}' is active and up-to-date.")
 
 
 def _normalize_job_state(state) -> str:
@@ -301,16 +491,31 @@ def get_gdrive_link(
         return None
 
 
-def clean_schema(schema: dict) -> dict:
-    """Cleans a Pydantic JSON schema to be compatible with Gemini REST API Schema."""
+def clean_schema(schema: dict, defs: dict | None = None) -> dict:
+    """
+    Cleans a Pydantic JSON schema to be compatible with Gemini REST API Schema,
+    recursively inlining $ref pointers from $defs.
+    """
+    if defs is None:
+        defs = schema.get("$defs", {})
+
+    if "$ref" in schema:
+        ref_path = schema["$ref"]
+        ref_name = ref_path.rsplit("/", 1)[-1]
+        if ref_name in defs:
+            resolved = clean_schema(defs[ref_name], defs=defs)
+            if "description" in schema and "description" not in resolved:
+                resolved["description"] = schema["description"]
+            return resolved
+
     cleaned = {}
     for k, v in schema.items():
-        if k in ("title", "default", "anyOf", "$defs"):
+        if k in ("title", "default", "anyOf", "$defs", "$ref"):
             continue
         if isinstance(v, dict):
-            cleaned[k] = clean_schema(v)
+            cleaned[k] = clean_schema(v, defs=defs)
         elif isinstance(v, list):
-            cleaned[k] = [clean_schema(item) if isinstance(item, dict) else item for item in v]
+            cleaned[k] = [clean_schema(item, defs=defs) if isinstance(item, dict) else item for item in v]
         else:
             cleaned[k] = v
 
@@ -358,6 +563,14 @@ def _build_extraction_request(invoice_file: Path, schema_dict: dict) -> dict:
 
     context_hint = f"Filename: {invoice_file.name}\nCurrent date: {datetime.now().strftime('%Y-%m-%d')}"
 
+    generation_config: dict = {
+        "responseMimeType": "application/json",
+        "responseSchema": schema_dict,
+    }
+    thinking_level_env = os.getenv("AI_THINKING_LEVEL")
+    if thinking_level_env:
+        generation_config["thinkingConfig"] = {"thinkingLevel": thinking_level_env.strip().upper()}
+
     return {
         "key": invoice_file.name,
         "request": {
@@ -377,10 +590,7 @@ def _build_extraction_request(invoice_file: Path, schema_dict: dict) -> dict:
                     ]
                 }
             ],
-            "generationConfig": {
-                "responseMimeType": "application/json",
-                "responseSchema": schema_dict,
-            },
+            "generationConfig": generation_config,
         },
     }
 
@@ -509,7 +719,9 @@ def ingest_batch(invoice_paths: list[Path], ingested_dir: Path) -> list[dict]:
 
     try:
         client = _create_genai_client(api_key)
-        logger.info(f"Submitting batch of {len(valid_pdfs)} invoice(s) in a single Gemini Batch Job...")
+        ai_model = os.getenv("AI_MODEL", DEFAULT_AI_MODEL)
+        check_ai_model_status(client, ai_model)
+        logger.info(f"Submitting batch of {len(valid_pdfs)} invoice(s) in a single Gemini Batch Job (model={ai_model})...")
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".jsonl", delete=False) as temp_jsonl:
             for pdf_path in valid_pdfs:
@@ -524,7 +736,6 @@ def ingest_batch(invoice_paths: list[Path], ingested_dir: Path) -> list[dict]:
         )
         logger.info(f"Uploaded batch request file: {uploaded_file.name}")
 
-        ai_model = os.getenv("AI_MODEL", "gemini-flash-latest")
         job = call_with_retry(
             client.batches.create,
             model=ai_model,
@@ -602,15 +813,17 @@ def ingest_batch(invoice_paths: list[Path], ingested_dir: Path) -> list[dict]:
 
 def reextract_invoice_sync(invoice_path: Path, previous_data: dict, validation_error: str) -> InvoiceData:
     """
-    Performs a fast 1-shot synchronous Gemini call to fix an extraction that failed math/VAT validation.
-    Preserves the existing gdrive_link from previous_data.
+    Performs a fast, bounded 1-shot synchronous Gemini call to fix an extraction that failed
+    math/VAT validation. Preserves the existing gdrive_link from previous_data.
     """
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY not found in environment.")
 
-    client = _create_genai_client(api_key)
-    ai_model = os.getenv("AI_MODEL", "gemini-flash-latest")
+    retry_timeout = int(os.getenv("GEMINI_RETRY_TIMEOUT_SECONDS", "60"))
+    client = _create_genai_client(api_key, timeout_seconds=retry_timeout)
+    retry_model = os.getenv("AI_RETRY_MODEL") or os.getenv("AI_MODEL", DEFAULT_AI_MODEL)
+    thinking_config = _build_retry_thinking_config(retry_model)
 
     pdf_bytes = invoice_path.read_bytes()
     correction_prompt = (
@@ -621,14 +834,17 @@ def reextract_invoice_sync(invoice_path: Path, previous_data: dict, validation_e
         "Previous extracted JSON:\n"
         f"{json.dumps(previous_data, indent=2)}\n\n"
         "Please carefully re-read the attached invoice/receipt image, identify where the previous extraction "
-        "misread numbers, missed a VAT rate bucket (0%, 10%, 13%, 20%), or misread the date, and return the corrected "
-        "structured JSON where all sums and VAT calculations are mathematically consistent."
+        "misread numbers, missed a VAT rate bucket in vat_breakdown (such as 4.9%, 10%, 13%, 20%, 0%, etc.), "
+        "or misread the date, and return the corrected structured JSON. "
+        "Report every VAT rate actually printed on the receipt as its own vat_breakdown entry; "
+        "never force-fit amounts into an incorrect VAT rate bucket if the receipt is genuinely illegible."
     )
 
-    logger.info(f"Running 1-shot synchronous Gemini correction for {invoice_path.name}...")
+    logger.info(f"Running bounded 1-shot synchronous Gemini correction for {invoice_path.name} (model={retry_model}, timeout={retry_timeout}s)...")
     response = call_with_retry(
         client.models.generate_content,
-        model=ai_model,
+        max_retries=1,
+        model=retry_model,
         contents=[
             types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"),
             correction_prompt,
@@ -637,6 +853,7 @@ def reextract_invoice_sync(invoice_path: Path, previous_data: dict, validation_e
             system_instruction=EXTRACTION_SYSTEM_INSTRUCTION,
             response_mime_type="application/json",
             response_schema=InvoiceData,
+            thinking_config=thinking_config,
         ),
     )
 
@@ -687,7 +904,9 @@ def ingest_run(
 
     try:
         client = _create_genai_client(api_key)
-        logger.info(f"Submitting {invoice_file.name} in batch mode using Files API...")
+        ai_model = os.getenv("AI_MODEL", DEFAULT_AI_MODEL)
+        check_ai_model_status(client, ai_model)
+        logger.info(f"Submitting {invoice_file.name} in batch mode using Files API (model={ai_model})...")
 
         schema_dict = clean_schema(InvoiceData.model_json_schema())
         request_payload = _build_extraction_request(invoice_file, schema_dict)
@@ -704,7 +923,6 @@ def ingest_run(
             )
             logger.info(f"Uploaded request file: {uploaded_file.name}")
 
-            ai_model = os.getenv("AI_MODEL", "gemini-flash-latest")
             job = call_with_retry(
                 client.batches.create,
                 model=ai_model,
